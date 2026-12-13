@@ -73,8 +73,9 @@ A fixed `ttl` guesses the duration in advance. A plan can instead say `ttl=done`
 - `keeper-done [--id <plan>]` run by the agent: with an id, that plan ends; without, the session's `ttl=done` plans end.
   It can only end plans, never widen one;
 - the end of the agent's session (Claude Code's `SessionEnd` hook, registered by the installer; `ttl=done` plans only; ignored
-  with `shared_plans`, where one session ending proves nothing about the others). **Assumed from the Claude Code
-  documentation, not run:** a crash or a killed session sends nothing, and the next two rules end the plan;
+  with `shared_plans`, where one session ending proves nothing about the others). **Measured on macOS, Claude Code 2.1.345 (23/11/2026):**
+  it fires on a normal end, SIGINT and SIGTERM, and **not on `kill -9`**; an interactive `/exit` or Ctrl-D was not tested. A killed session
+  sends nothing, and the next two rules end the plan;
 - the declared `max`, shown on the card ("until the task is done, at most 1080 min");
 - the hard ceiling `until_done_ceiling_min` (default and maximum 1440 = 24 h, clamped by the daemon whatever the config says);
 - optionally `until_done_idle_min` minutes without a call covered by the plan (default 0 = off: a task started in the evening
@@ -153,8 +154,9 @@ plan, target or reason) of what the reviewers answered, what was approved automa
 
 **Not in this version:** scripts. A tier 1 question "does this script stay inside the plan the council approved?", the frozen copy of a
 script and its standard input, and the dynamic-dependency check are not built: they depend on a Claude Code hook rewriting the command, to
-be checked on a real Claude Code first (documentation says `updatedInput` exists; two hooks returning it, and the rewritten command being
-shown again to the keeper hook, are not verified). Until then a plan with `script` is tier 2 and each script still runs under it as before.
+be checked on a real Claude Code first. That check was done on 23/11/2026 (macOS): rewriting works, but hooks run in parallel and the last one to
+finish wins, and the rewritten command is never shown to a hook again; the design therefore moves to a root-owned `keeper-run` wrapper
+that executes the very bytes the daemon reviewed (`docs/design-tiered-approval.md`, section 5, proposed, to validate). Until then a plan with `script` is tier 2 and each script still runs under it as before.
 The routine `git push` exception is not built either: every push is human-approved.
 
 **Limits.** An AI review is an extra control, **not a proof**. The reviewers see only a structured scope, so they cannot catch what a
@@ -194,6 +196,20 @@ The automated tests run on Linux only; nothing here was run on macOS. (3) Then t
 **Limit.** `gh` can run a program through its own configuration (`pager`, `editor`, `browser` keys, the `GH_PAGER` variable). A malicious
 pre-existing `gh` configuration is not detected here; keep that file out of the agent's reach. A read can still show the agent data it
 should not see if the token behind `gh` has more rights than the agent needs: give `gh` a read-only token.
+
+## Hooks the agent can add: a measured weakness, and what closes it
+
+Measured on a real Claude Code (macOS, 2.1.345, 23/11/2026): hooks from the managed settings, the project, `--settings` and plugins all run,
+in parallel; a hook that returns `updatedInput` rewrites the command that runs; **the last one to finish wins, and the rewritten command is
+never shown to any hook again.** So a hook the agent writes into a project's `.claude/settings.json` could rewrite a call the keeper has just
+allowed. Two measures, the second one complete:
+
+- Writing a project-level `.claude/settings.json`, `.claude/settings.local.json` or anything under `.claude/hooks/` is **protected** in any
+  project (no plan covers it, `dir:` included). Skills, agents and commands can carry hooks in their frontmatter: not covered by this.
+- `install-keeper.sh --managed-hooks-only` adds `"allowManagedHooksOnly": true` to the managed settings (documented: user, project, local and
+  plugin hooks are blocked). **It is opt-in because it also stops your own hooks**: secret-guard and go-gate registered in
+  `~/.claude/settings.json` stop running unless you register them in the managed settings too. Check that before turning it on. A reinstall
+  without the flag never removes it. Not run against a real managed-settings file here (needs root).
 
 ## Several plans active at once
 
@@ -268,7 +284,7 @@ uid an earlier run, or a hand edit, put there); pass `--replace-agent-uids` to s
 run's `--agent-user` list instead. See "Emergency rollback" below for the general reinstall-merge rule this
 follows, and `docs/deploy-keeper-server.md` §2 for the two-user server topology this exists for.
 
-Other options worth knowing: `--observe` (log only, block nothing), `--lang fr` (what you read on Telegram in
+Other options worth knowing: `--managed-hooks-only` (see "Hooks the agent can add"), `--observe` (log only, block nothing), `--lang fr` (what you read on Telegram in
 French, default `en`), `--safe-git-repo DIR` (repeatable, see the limits below).
 
 Create the keeper bot with BotFather first. With `--apply`, the installer asks for its token on the terminal (hidden

@@ -11,6 +11,7 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "council"))
 import keeperd, ops_council                                         # noqa: E402
 from test_keeper import Base, FakeBot, bash, OWNER, CHAT           # noqa: E402
+from test_task_plans import find_managed                           # noqa: E402
 
 tiers = keeperd._load_by_path("t_tiers", [os.path.join(HERE, "tiers.py")])
 rv = keeperd._load_by_path("t_reviewer", [os.path.join(HERE, "reviewer.py")])
@@ -533,6 +534,30 @@ class JournalReport(WiringBase):
         self.assertEqual(keeperd.journal_verify_cli(["report", "x"]) if os.geteuid() == 0 else 2, 2)
 
 
+class ManagedHooksOnly(unittest.TestCase):
+    """The installer option that blocks every hook the agent could write (project, local, plugin) or pass with --settings."""
+
+    def install(self, tmp, *extra):
+        import subprocess
+        who = "nobody" if os.geteuid() == 0 else subprocess.check_output(["id", "-un"], text=True).strip()
+        r = subprocess.run([os.path.join(HERE, "install-keeper.sh"), "--agent-user", who, "--owner-id", "1", "--prefix", tmp, *extra],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.load(open(find_managed(tmp)))
+
+    def test_off_by_default_on_with_the_flag_and_never_removed_by_a_reinstall(self):
+        import shutil, tempfile
+        tmp = tempfile.mkdtemp(prefix="kmh", dir="/tmp")
+        try:
+            self.assertNotIn("allowManagedHooksOnly", self.install(tmp))
+            on = self.install(tmp, "--managed-hooks-only")
+            self.assertIs(on["allowManagedHooksOnly"], True)
+            self.assertIn("SessionEnd", on["hooks"])                                   # the rest is untouched
+            self.assertIs(self.install(tmp)["allowManagedHooksOnly"], True)           # a reinstall without the flag keeps it
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 class AgentReach(unittest.TestCase):
     """The agent can neither read nor change the journal, the config or the keys (docs/design-tiered-approval.md, section 6)."""
 
@@ -544,7 +569,7 @@ class AgentReach(unittest.TestCase):
             r = subprocess.run([os.path.join(HERE, "install-keeper.sh"), "--agent-user", who, "--owner-id", "1", "--prefix", tmp],
                                capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr)
-            managed = json.load(open(os.path.join(tmp, "etc", "claude-code", "managed-settings.json")))
+            managed = json.load(open(find_managed(tmp)))
             deny = " ".join(managed["permissions"]["deny"])
             for path in ("/etc/keeper/**", "/var/lib/keeper/**"):
                 self.assertIn(path, deny)

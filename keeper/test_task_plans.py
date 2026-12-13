@@ -16,6 +16,14 @@ H = 3600
 DONE = "id=night; targets=web; actions=deploy; ttl=done"
 
 
+def find_managed(prefix):
+    """The managed-settings.json an install wrote under `prefix`: /etc/claude-code on Linux, Library/Application Support/ClaudeCode on
+    macOS (found by the macOS run of 23/11/2026, where the Linux-only path made two tests fail)."""
+    found = [os.path.join(r, f) for r, _d, fs in os.walk(prefix) for f in fs if f == "managed-settings.json"]
+    assert len(found) == 1, found
+    return found[0]
+
+
 class TaskPlans(Base):
     def entries(self, event=None):
         with open(self.k.journal_path) as f:
@@ -356,7 +364,7 @@ class InstallerWiring(unittest.TestCase):
         r = subprocess.run([os.path.join(HERE, "install-keeper.sh"), "--agent-user", who, "--owner-id", "1", "--prefix", tmp],
                            capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
-        return os.path.join(tmp, "etc", "claude-code", "managed-settings.json")
+        return find_managed(tmp)                       # Linux and macOS keep it in different places
 
     def test_session_end_hook_and_keeper_done_wrapper_are_installed_once(self):
         import shutil, tempfile
