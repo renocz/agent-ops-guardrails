@@ -152,12 +152,8 @@ plan, target or reason) of what the reviewers answered, what was approved automa
    on the real install, and check that `/stop` then `/auto on` behaves as described.
 4. Only then, the owner's separate GO and a root edit to `"auto_approval_mode": "active"` and a restart. Until then nothing changes behaviour.
 
-**Not in this version:** scripts. A tier 1 question "does this script stay inside the plan the council approved?", the frozen copy of a
-script and its standard input, and the dynamic-dependency check are not built: they depend on a Claude Code hook rewriting the command, to
-be checked on a real Claude Code first. That check was done on 23/11/2026 (macOS): rewriting works, but hooks run in parallel and the last one to
-finish wins, and the rewritten command is never shown to a hook again; the design therefore moves to a root-owned `keeper-run` wrapper
-that executes the very bytes the daemon reviewed (`docs/design-tiered-approval.md`, section 5, proposed, to validate). Until then a plan with `script` is tier 2 and each script still runs under it as before.
-The routine `git push` exception is not built either: every push is human-approved.
+**Scripts** are in the next section. **Not in this version:** the routine `git push` exception (every push is human-approved), a one-shot human card
+for a single script (a script that is not approved automatically asks for a plan the human approves), and the SSH study.
 
 **Limits.** An AI review is an extra control, **not a proof**. The reviewers see only a structured scope, so they cannot catch what a
 plan's wording hides; the per-call guard and the human cover part of that. Models can be wrong both ways: the evaluation measures it,
@@ -196,6 +192,46 @@ The automated tests run on Linux only; nothing here was run on macOS. (3) Then t
 **Limit.** `gh` can run a program through its own configuration (`pager`, `editor`, `browser` keys, the `GH_PAGER` variable). A malicious
 pre-existing `gh` configuration is not detected here; keep that file out of the agent's reach. A read can still show the agent data it
 should not see if the token behind `gh` has more rights than the agent needs: give `gh` a read-only token.
+
+## Scripts: `keeper-run` runs the bytes that were reviewed (23/11/2026, issue 26)
+
+An opaque script cannot be judged from its command line, and a file can change between the check and the run. Rewriting the command from a hook is
+not a safe answer (measured, see "Hooks the agent can add"). So a script runs through a root-owned wrapper:
+
+```
+/opt/agent-guardrails/bin/keeper-run <sh|bash> <script> [args...] [< input]
+```
+
+1. The wrapper reads the script **once**, and the input (`< file`, a regular file only; anything else is no input) to the end, into memory, and sends them with the
+   arguments and the working directory to the daemon (`run-check`).
+2. The daemon decides. **A plan the human approved** covers the script like any plan: the action `script` and a target matching the script name or an
+   argument; the scan result is recorded, not enforced. **An automatically approved plan** covers it only if: the static scan finds no dynamic dependency
+   (below); every program it calls, on this machine and on the target of an `ssh host '...'`, is on the owner's `allowed_programs` list (**empty list: nothing
+   is approved automatically**); one reviewer, whose only question is "does this content stay inside the plan that was approved?", answers `approve` (the
+   script and its input are masked; if a secret may remain, or the content is over 60 KB, nothing is sent and the answer is the human); the journal records
+   the verdict, bound to the sha256 of the content, before the answer is returned. Not one council per script: the council judged the plan.
+3. On `allow` the wrapper checks that the sha256 judged is the sha256 it holds, then runs **those bytes**: a sealed in-memory file on Linux, a pipe on macOS;
+   nothing is read from the file again. The input becomes the script's standard input (shape to use for the real case "a script that runs `ssh` with
+   another script on standard input": `keeper-run bash deploy.sh < remote.sh`, with `ssh host 'bash -s'` reading the inherited input).
+4. **The hook** accepts the shape (absolute path, one statement, plain arguments: no variable, glob, tilde, substitution or pipe) when the session holds a plan
+   with `script`, and records the announcement; the wrapper's `run-check` is only answered for a command the hook announced (same directory, interpreter, script
+   and arguments, once, within 2 minutes), which is how the daemon learns the session. **An automatically approved plan never covers a script run any other way**
+   (`bash script.sh`).
+
+**Dynamic dependency** (the script is then not eligible for an automatic approval): code fetched or evaluated at run time or a file that was not read: `eval`,
+`source`, `.`, `curl | sh`, `bash other.sh`, `python job.py`, a program called by a relative path, a command name from a variable or a substitution, an
+unquoted heredoc with a substitution, `ssh` with a file as standard input or without a literal remote command, `-o ProxyCommand` and friends, a change of `PATH`,
+`LD_*`, `BASH_ENV`..., a script that reads its own path (`$0`; it runs from a pipe), a shebang that is not a shell. Reading a DATA file (a compose file, a configuration) is
+not one. Anything the scan cannot parse counts as dynamic.
+
+Config (root-owned): `"allowed_programs": ["docker", "systemctl", "ssh", "git", "/usr/bin/rsync"]`: a bare name, or an absolute path for a program the script calls by path.
+
+**Limits, written plainly.** For opaque scripts **the decision is the model's**, plus these static rules: a shell is a complicated language and the scan is a heuristic,
+not a proof. The wrapper runs as the agent's own user (the hook refuses `LD_PRELOAD=...` in front of it and the stub unsets such variables, but a determined agent
+that controls its own process is not a threat this stops); a plan the human approved still allows any script; files a script reads as data are **not** frozen (a
+compose file decides what `compose up` runs; the reviewer sees the script, not that file); programs are bounded by name, never by what the binary is; on the target
+of an `ssh` only the names in the literal command are checked, never the binary or what it does; a reviewer can be wrong both ways. Not tested on macOS (the pipe
+fallback is exercised on Linux by forcing it) and not with a real Claude Code calling the hook.
 
 ## Hooks the agent can add: a measured weakness, and what closes it
 
@@ -511,6 +547,8 @@ cover:
 `python3 test_task_plans.py` covers the task-lifetime plans: parsing, the council's findings (fixed button bound, ceiling re-applied after a restart, no state write per call), the declared max and the 24 h ceiling (config included), a plan covering a whole night then stopping, the frozen scope, `keeper-done`, session end, revocation, eviction and renewal reasons, the sweep, the idle rule, the owner's fixed-time button, the client's `SessionEnd` forwarding and the installer wiring.
 
 `python3 test_reviewers.py` covers the tiers (every scope class, every irreversible/outbound/secret call shape and ordinary calls that must not be flagged), the reviewer (strict approval rule, own-vendor and unapproved-provider refusal, caps and their persistence, payload minimality and secret refusal, injected text as data, garbled and unreachable answers), the wiring (observe changes nothing, active approves only tier 1 and 2, the card with the opinion for the rest, the per-call guard, halt, journal failure, replaced or stopped plans, restart) and the agent's reach (managed-settings deny rules, no socket operation reading config or journal, key from a file only). Every model is a fake.
+
+`python3 test_scriptscan.py` and `python3 test_keeper_run.py` cover keeper-run: the scan (clean shapes, every dynamic-dependency shape, programs off the list on this machine and on the target, heredocs, functions, odd input), the hook shape (accepted and refused command lines), the daemon (human plan, automatic plan with a fake reviewer: approve, refuse, escalate, garbled, unreachable; secrets and oversize sent nowhere; injected instructions as data; a halt or a plan ended during the review; a failed journal write; announcement bound to directory, script and arguments, used once), the wrapper (a file changed after the read or during the run is not what runs, a verdict for other bytes, an unreachable keeper, a refused environment, an open pipe never waited for, the sealed copy, the pipe fallback, an absolute interpreter) and a run over the real socket.
 
 `python3 test_tier0.py` covers tier 0: about 100 command shapes through the matcher (every known read, every listed verb beyond its exact shape, every write and sensitive call), the three modes (observe changes no decision for any command), unknown actions, the journal entries, and the emergency halt (button, command, `/stop <id>` not halting, owner-only resume, persistence, the agent unable to resume, French messages).
 

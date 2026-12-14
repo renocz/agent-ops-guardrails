@@ -273,8 +273,8 @@ class WiringBase(Base):
         self.bot = bot
         self.cfg.update(reviewers=dict(RC), persistent_targets=["pgdata"], max_proposals_per_hour=50)
 
-    def keeper(self, mode, client=None, **extra):
-        cfg = dict(self.cfg, auto_approval_mode=mode, state_dir=os.path.join(self.dir, f"st{mode}{len(extra)}"), **extra)
+    def keeper(self, auto, client=None, **extra):
+        cfg = dict(self.cfg, auto_approval_mode=auto, state_dir=os.path.join(self.dir, f"st{auto}{len(extra)}{len(os.listdir(self.dir))}"), **extra)
         k = keeperd.Keeper(cfg, self.bot, clock=self.clock)
         self.client = client or FakeClient()
         k.reviewer.client_factory = factory(self.client)
@@ -584,7 +584,7 @@ class AgentReach(unittest.TestCase):
         import re
         src = open(os.path.join(HERE, "keeperd.py")).read()
         ops = sorted(set(re.findall(r'req\.get\("op"\) == "([a-z-]+)"', src)) | {"check"})
-        self.assertEqual(ops, ["check", "observe", "session-end", "status"])               # nothing that reads config or journal
+        self.assertEqual(ops, ["check", "observe", "run-check", "session-end", "status"])   # none returns config or journal (run-check: a verdict and a sha)
 
     def test_the_reviewer_key_is_read_from_a_file_and_never_from_the_config_or_the_agents_environment(self):
         r = rv.Reviewer({"reviewers": dict(RC, api_key_file="/nonexistent/key")}, ops_council, keeperd.mask_text, {}, lambda: None)

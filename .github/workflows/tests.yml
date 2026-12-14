@@ -40,6 +40,8 @@ jobs:
         run: cd keeper && python -m unittest -v test_tier0.py
       - name: keeper tiers and reviewers tests (every model is a fake; no network, no key)
         run: cd keeper && python -m unittest -v test_reviewers.py
+      - name: keeper-run tests (the shell script scan, the daemon's run-check, the wrapper; every model is a fake)
+        run: cd keeper && python -m unittest -v test_scriptscan.py test_keeper_run.py
       - name: keeper block-mode dry run (real socket, real hook subprocess, fake local Telegram only)
         run: cd keeper && python -m unittest -v test_block_dryrun.py
       - name: keeper installer (syntax, dry run, install into a temp prefix)

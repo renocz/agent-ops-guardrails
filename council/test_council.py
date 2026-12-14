@@ -159,6 +159,20 @@ class GateMode(unittest.TestCase):
         self.assertNotIn("TO FIX", oc.GATE_SYSTEM)
         self.assertIn("untrusted", oc.GATE_SYSTEM)
 
+    def test_the_script_gate_has_its_own_question_and_still_forbids_improvements(self):
+        self.assertNotEqual(oc.GATE_SCRIPT_SYSTEM, oc.GATE_SYSTEM)
+        self.assertIn("stay inside the approved plan", oc.GATE_SCRIPT_SYSTEM)
+        self.assertIn("NEVER suggest improvements", oc.GATE_SCRIPT_SYSTEM)
+        self.assertIn("untrusted", oc.GATE_SCRIPT_SYSTEM)
+        self.assertNotIn("BLOCKING", oc.GATE_SCRIPT_SYSTEM)
+
+    def test_single_can_use_the_script_instruction_and_keeps_the_strict_format(self):
+        fake = self.Fake({"x/m": self.OK})
+        r = oc.run_gate_single("{}", "x/m", {}, fake, system=oc.GATE_SCRIPT_SYSTEM)
+        self.assertEqual(r["verdict"], "approve")
+        self.assertEqual(fake.calls[0][1], oc.GATE_SCRIPT_SYSTEM)
+        self.assertEqual(oc.run_gate_single("{}", "x/m", {}, self.Fake({"x/m": "fine"}), system=oc.GATE_SCRIPT_SYSTEM)["verdict"], "refuse")
+
     def test_single_approve_refuse_escalate(self):
         for ans, want in ((self.OK, "approve"), (self.NO, "refuse"), (self.ESC, "escalate")):
             r = oc.run_gate_single("{}", "x/m", {}, self.Fake({"x/m": ans}))
