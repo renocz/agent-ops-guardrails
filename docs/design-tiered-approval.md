@@ -150,7 +150,7 @@ opt-in because it also stops the owner's own hooks (secret-guard, go-gate in `~/
 managed settings too. Skills, agents and commands can also carry hooks in their frontmatter: only `allowManagedHooksOnly` covers that.
 (3) `SessionEnd` is not a reliable end of a plan: a killed process sends nothing, so the declared max and the 24 h ceiling stay the real bound.
 
-**Proposed mechanism for scripts, to validate before any code (it replaces the rewrite and the keeper-owned frozen directory).** A root-owned
+**Mechanism for scripts, validated by the owner on 23/11/2026 and built (it replaces the rewrite and the keeper-owned frozen directory): `keeper-run`.** A root-owned
 wrapper, `keeper-run`, runs under `env -i python3 -I`:
 
 1. The agent runs `keeper-run <interpreter> <script> [args]`, optionally with a file on the wrapper's standard input. The closed shapes
@@ -204,9 +204,9 @@ the last PR). Until then behaviour is unchanged.
 ## 8b. Status of the build (23/11/2026)
 
 Built: journal (PR 20), per-task plans (PR 21), tier 0 (PR 23), tiers 1 to 3 by code, the per-call guard, the single reviewer, the
-council gate, observe mode, the caps, the evaluation script (PR 4). **Not built**: scripts (the frozen copy, the per-script question, the
-dynamic-dependency check, the programs list): they wait for the spike on a real Claude Code; the routine `git push` exception (every push is
-human-approved); SSH study. Deviation from section 4, on purpose: the reviewers receive the structured scope only (the agent's text is opt-in),
+council gate, observe mode, the caps, the evaluation script (PR 25), and `keeper-run` with the per-script question, the dynamic-dependency
+scan and the programs list (PR 5). **Not built**: the routine `git push` exception (every push is human-approved); a one-shot human card for
+a single script; the SSH study. Deviation from section 4, on purpose: the reviewers receive the structured scope only (the agent's text is opt-in),
 because without scripts there is nothing else to judge and free text is the injection channel.
 
 ## 9. Delivery

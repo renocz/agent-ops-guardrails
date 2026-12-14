@@ -152,6 +152,47 @@ class Reviewer:
             res["reasons"] = ["advice only: the human decides this tier"] + res["reasons"]
         return res
 
+    SCRIPT_MAX = 60 * 1024                                                       # script and input, each: bigger means the human
+
+    def review_script(self, plan, script_text, args, stdin_text=None):
+        """One model, one question: does this content stay inside the plan the council (or tier 1) approved? Everything sent is masked; if
+        the content may hold a secret after masking, or is too large, NOTHING is sent and the answer is the human. Never raises."""
+        try:
+            return self._review_script(plan, script_text, args, stdin_text)
+        except Exception as e:
+            return human(f"reviewer error: {type(e).__name__}")
+
+    def _review_script(self, plan, script_text, args, stdin_text):
+        if not self.configured():
+            return human("no reviewer configured")
+        models = self._models_for(1)
+        why = self._check_models(models, 1) or self._caps(1, False)
+        if why:
+            return human(why, models=models)
+        if len(script_text.encode("utf-8", "replace")) > self.SCRIPT_MAX or len((stdin_text or "").encode("utf-8", "replace")) > self.SCRIPT_MAX:
+            return human("the script or its input is too large to review", models=models)
+        data = {"plan": {"plan_id": plan.get("id"), "actions": list(plan.get("actions") or []),
+                         "targets": [str(t) for t in (plan.get("targets") or [])][:30]},
+                "script": script_text, "arguments": [str(a) for a in args][:30], "script_input": stdin_text}
+        raw = json.dumps(data, ensure_ascii=True, sort_keys=True)
+        masked = self.mask(self.council.mask_secrets(raw)[0])
+        if masked != raw or _LEFTOVER.search(masked):
+            return human("the script or its input may contain a secret; nothing was sent", models=models)
+        try:
+            client, ccfg = self.client_factory(self.cfg)
+        except Exception as e:
+            return human(f"reviewer key unavailable: {type(e).__name__}", models=models)
+        self._spend(1, False)
+        res = self.council.run_gate_single(masked, models[0], ccfg, client, system=self.council.GATE_SCRIPT_SYSTEM)
+        res["kind"], res["sent"] = "ai-script", True
+        res["reasons"] = [self.mask(str(r))[:REASON_MAX] for r in res.get("reasons", [])][:8]
+        return res
+
+    @staticmethod
+    def approves_script(res):
+        """The single place that turns a script opinion into an allow: a clean `approve` from a model that was really asked."""
+        return res.get("verdict") == "approve" and not res.get("error") and res.get("sent") is True and res.get("kind") == "ai-script"
+
     @staticmethod
     def approves(tier, res):
         """The single place that turns an opinion into an approval: tiers 1 and 2, a clean `approve`, no error."""

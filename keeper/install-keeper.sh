@@ -180,7 +180,7 @@ fi
 mkd "$BASE" 755 "root:$ROOTGRP"
 mkd "$LIB" 755 "root:$ROOTGRP"
 mkd "$BIN" 755 "root:$ROOTGRP"
-for f in "$HERE/keeperd.py" "$HERE/journal.py" "$HERE/tier0.py" "$HERE/tiers.py" "$HERE/reviewer.py" "$REPO/council/ops_council.py" "$HERE/keeper_client.py" "$REPO/go-gate/go_gate.py" "$REPO/secret-guard/secret_guard.py"; do
+for f in "$HERE/keeperd.py" "$HERE/journal.py" "$HERE/tier0.py" "$HERE/tiers.py" "$HERE/reviewer.py" "$HERE/scriptscan.py" "$HERE/keeper_run.py" "$REPO/council/ops_council.py" "$HERE/keeper_client.py" "$REPO/go-gate/go_gate.py" "$REPO/secret-guard/secret_guard.py"; do
   put "$LIB/$(basename "$f")" 644 "root:$ROOTGRP" "$f"
 done
 printf '#!/bin/sh\nexec /usr/bin/env -i %s -I %s/keeper_client.py propose "$@"\n' "$PY" "$LIB" > "$TMP/keeper-propose"
@@ -191,6 +191,11 @@ put "$LIB/mode" 644 "root:$ROOTGRP" "$TMP/mode"
 put "$BIN/keeper-propose" 755 "root:$ROOTGRP" "$TMP/keeper-propose"
 put "$BIN/keeper-status" 755 "root:$ROOTGRP" "$TMP/keeper-status"
 put "$BIN/keeper-done" 755 "root:$ROOTGRP" "$TMP/keeper-done"
+# keeper-run: runs a script from the bytes the daemon reviewed. It keeps the caller's environment (the script needs it), so the stub only
+# drops the variables that change what a program is; the wrapper itself refuses to run if one is still set. Absolute path only: the hook
+# accepts nothing else.
+printf '#!/bin/sh\nexec /usr/bin/env -u LD_PRELOAD -u LD_LIBRARY_PATH -u LD_AUDIT -u DYLD_INSERT_LIBRARIES -u DYLD_LIBRARY_PATH -u DYLD_FRAMEWORK_PATH -u BASH_ENV -u ENV %s -I %s/keeper_run.py "$@"\n' "$PY" "$LIB" > "$TMP/keeper-run"
+put "$BIN/keeper-run" 755 "root:$ROOTGRP" "$TMP/keeper-run"
 # For the human, as root: the log summary, printed locally. Mode 700, never setuid: the agent must not be able to run it
 # (the script also refuses anyone who is not root, and the log itself belongs to $KUSER).
 printf '#!/bin/sh\nexec /usr/bin/env -i %s -I %s/keeperd.py --summary "$@"\n' "$PY" "$LIB" > "$TMP/keeper-summary"

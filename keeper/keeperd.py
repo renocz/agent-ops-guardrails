@@ -32,7 +32,7 @@ DEFAULTS = {"socket": "/var/run/keeper/keeper.sock", "state_dir": "/var/lib/keep
             "wait_max_sec": 50, "hook_timeout_sec": 60, "max_active_plans": 3,
             "standing_plans": [], "unattended_actors": [], "shared_plans": False,
             "free_write_paths": [], "until_done_ceiling_min": 1440, "until_done_idle_min": 0,
-            "auto_approval_mode": "observe", "reviewers": {}, "persistent_targets": []}
+            "auto_approval_mode": "observe", "reviewers": {}, "persistent_targets": [], "allowed_programs": []}
 UNTIL_DONE_HARD_CAP_MIN = 1440          # a `ttl=done` plan never outlives 24 h, whatever the config file says
 MAX_ACTIVE_PLANS_HARD_CAP = 5          # a config typo (or an attempt from a writable config) cannot go past this
 # Standing plans (design: docs/design-keeper-server.md §2): a closed, exact-literal allowlist for an agent nobody is
@@ -390,6 +390,11 @@ def _load_by_path(name, candidates):
 def load_council_module():
     return _load_by_path("keeper_council", [os.path.join(HERE, "ops_council.py"),
                                             os.path.join(HERE, "..", "council", "ops_council.py")])
+
+
+RUN_BIN = "/opt/agent-guardrails/bin/keeper-run"
+RUN_INTERPRETERS = ("sh", "bash")
+RUN_SCRIPT_MAX, RUN_STDIN_MAX, RUN_ARGS_MAX = 200 * 1024, 300 * 1024, 64
 
 
 def load_tier0_module():
@@ -753,6 +758,8 @@ class Keeper:
         mode = cfg.get("auto_approval_mode")
         self.auto_mode = mode if mode in AUTO_MODES else "off"
         self.tiers = _load_by_path("keeper_tiers", [os.path.join(HERE, "tiers.py")])
+        self._announced = []                       # keeper-run commands the hook allowed, waiting for their wrapper's run-check
+        self.scriptscan = _load_by_path("keeper_scriptscan", [os.path.join(HERE, "scriptscan.py")])
         self.journal_mod = load_journal_module()
         self.journal_path = os.path.join(cfg["state_dir"], "journal.jsonl")
         self.journal = self.journal_mod.Journal(self.journal_path, clock=self.now)
@@ -1041,6 +1048,147 @@ class Keeper:
             self.save()
         return ended
 
+    # ----- keeper-run (docs/design-tiered-approval.md, section 5) -------------------------------------------------
+    @staticmethod
+    def _run_key(cwd, interp, script, args):
+        try:
+            where = os.path.realpath(cwd or "")
+        except (OSError, ValueError):
+            where = str(cwd)
+        return (where, interp, script, tuple(args))
+
+    def run_shape(self, cmd):
+        """`/opt/agent-guardrails/bin/keeper-run <sh|bash> <script> [args...] [< file]`, one statement, nothing else: a dict, or None.
+        Substitutions (`$( )`, backticks, `<( )`, `${ }`) are refused here: they run code BEFORE keeper-run starts."""
+        if not isinstance(cmd, str) or re.search(r"\$\(|`|<\(|>\(|\$\{|\n", cmd):
+            return None
+        try:
+            stmts, _c, balanced = self.gate.scan(cmd)
+            if not balanced or len(stmts) != 1 or len(self.gate.pipeline_stages(stmts[0])) != 1:
+                return None
+            toks = shlex.split(cmd)
+        except (ValueError, TypeError):
+            return None
+        if len(toks) < 3 or toks[0] != RUN_BIN or toks[1] not in RUN_INTERPRETERS or toks[2].startswith("-"):
+            return None
+        redirect = None
+        if len(toks) >= 2 and toks[-2] == "<":
+            redirect, toks = toks[-1], toks[:-2]
+        elif toks[-1].startswith("<") and len(toks[-1]) > 1 and not toks[-1].startswith(("<<", "<(")):
+            redirect, toks = toks[-1][1:], toks[:-1]
+        # The shell has already expanded the line when the wrapper starts, so the hook can only match what it can see: no variable, glob,
+        # tilde, brace or history expansion, no escape, no control operator.
+        if len(toks) < 3 or any(re.search(r"[<>|;&$`*?\[\]{}!\\]", t) or t.startswith("~") for t in toks):
+            return None
+        return {"interpreter": toks[1], "script": toks[2], "args": toks[3:], "stdin": redirect}
+
+    def _run_deny(self, sid, reason, sha=None, plans=None, opinion=None, extra=None, identity=None):
+        act = {"kind": "script", "script_sha256": sha}
+        act.update(extra or {})
+        self.log({"event": "run-denied", "session": sid})
+        self.jr("run-check", plans=plans or [], action=act, result="denied: " + reason[:300], opinion=opinion,
+                identity=identity if identity is not None else None, tier="none")
+        if self.cfg["mode"] != "block":                                  # observe: recorded, nothing is blocked
+            return {"decision": "allow", "reason": "", "sha256": sha, "observed": True}
+        return {"decision": "deny", "reason": "keeper: " + reason, "sha256": sha}
+
+    def run_check(self, req, peer_uid=None):
+        """The wrapper's question: may THESE bytes run, under this session's plans? Bound to the sha256 of the content, the arguments and
+        the plan. A plan the human approved covers the script as any plan does (the scan result is recorded, not enforced). An
+        automatically approved plan covers it only if the static scan is clean, every program is on `allowed_programs`, and one reviewer
+        answers that the content stays inside the plan; every failure, including a failed journal write, is a denial."""
+        import base64, binascii
+        sid = None
+        self._ident = {"session": None, "actor": None, "peer_uid": peer_uid}
+        ident = dict(self._ident)
+        try:
+            interp, name = req["interpreter"], req["script"]
+            args = req.get("args") or []
+            script = base64.b64decode(req["script_b64"], validate=True)
+            stdin = base64.b64decode(req.get("stdin_b64") or "", validate=True)
+            ok = (interp in RUN_INTERPRETERS and isinstance(name, str) and 0 < len(name) <= 512 and isinstance(args, list)
+                  and len(args) <= RUN_ARGS_MAX and all(isinstance(a, str) and len(a) <= 4096 and "\x00" not in a for a in args)
+                  and len(script) <= RUN_SCRIPT_MAX and len(stdin) <= RUN_STDIN_MAX and "\x00" not in name)
+            text = script.decode("utf-8")
+            stdin_text = stdin.decode("utf-8") if stdin else None
+        except (KeyError, TypeError, ValueError, binascii.Error, UnicodeDecodeError):
+            return self._run_deny(sid, "keeper-run: the request is malformed or the script or its input is not UTF-8 text", identity=ident)
+        sha = hashlib.sha256(script).hexdigest()
+        # The wrapper does not know the agent's session. The hook announced this very command (same directory, interpreter, script and
+        # arguments) a moment ago, with the session it came from; no announcement, no verdict: keeper-run only works as a tool call the
+        # hook has seen.
+        with self.lock_scope("run-announce"):
+            key = self._run_key(req.get("cwd"), interp if isinstance(interp, str) else "", name if isinstance(name, str) else "",
+                                args if isinstance(args, list) else [])
+            now = self.now()
+            self._announced = [x for x in self._announced if x["at"] > now - 120]
+            hit = next((x for x in self._announced if x["key"] == key), None)
+            if hit:
+                self._announced.remove(hit)
+        if hit is None:
+            return self._run_deny(None, "keeper-run was not announced by the hook: run it as a Bash command, by its absolute path, with "
+                                  "plain arguments (no variable, glob or substitution)", sha, identity=ident)
+        sid = hit["sid"]
+        ident["session"] = self._ident["session"] = str(sid) if sid is not None else None
+        if not ok:
+            return self._run_deny(sid, "keeper-run: the interpreter, the script name or the arguments are out of bounds", sha=sha, identity=ident)
+        extra = {"interpreter": interp, "script_len": len(script), "stdin_sha256": hashlib.sha256(stdin).hexdigest() if stdin else None,
+                 "stdin_len": len(stdin), "args_count": len(args), "args_hmac": self.journal.fingerprint("\0".join(args))}
+        cmdline = interp + " " + " ".join(shlex.quote(x) for x in [name] + args)
+        with self.lock_scope("run-check"):
+            self.gate.CWD = req.get("cwd")
+            active = self._purge(str(sid), self.session(sid))
+            cands = [a for a in active if "script" in a["plan"].get("actions", [])]
+            if not cands:
+                return self._run_deny(sid, "no active plan whose actions include `script`; propose one with keeper-propose", sha, extra=extra, identity=ident)
+            cover, gaps = None, []
+            for a in sorted(cands, key=lambda a: bool(a.get("auto"))):      # a plan the human approved first
+                g_ = self.gate.coverage_gap(a["plan"], "Bash", {"command": cmdline}, "script", cmdline)
+                if g_ is None:
+                    cover = a
+                    break
+                gaps.append(f"plan '{a['plan'].get('id') or '-'}': {self.gate.describe_gap(g_, a['plan'])}")
+            if cover is None:
+                return self._run_deny(sid, "no active plan covers this script: " + "; ".join(gaps)[:400], sha, extra=extra, identity=ident)
+            plan, plan_id = cover["plan"], cover["plan"].get("id")
+            scan = self.scriptscan.scan(text, self.gate, self.cfg.get("allowed_programs") or [])
+            extra.update({"scan_eligible": scan["eligible"], "scan_dynamic": [d[:80] for d in scan["dynamic"]][:6],
+                          "programs": scan["programs"][:20], "remote_programs": scan["remote_programs"][:20],
+                          "programs_outside_list": scan["outside"][:20]})
+            if not cover.get("auto"):
+                self._usage_dirty = True
+                self._touch_usage(cover, "script", cmdline, {})
+                self.jr("run-check", plans=[plan_id], action=dict(extra, kind="script", script_sha256=sha),
+                        result="allowed under a plan the human approved", identity=ident, tier="human")
+                return {"decision": "allow", "reason": "", "sha256": sha}
+            if self.state.get("auto_halt") or self.auto_mode != "active":
+                return self._run_deny(sid, "automatic approval is halted or off: a plan the human approves must cover this script",
+                                      sha, [plan_id], extra=extra, identity=ident)
+            if not scan["eligible"]:
+                why = "; ".join(scan["dynamic"][:3] + [f"program(s) not on allowed_programs: {', '.join(scan['outside'][:6])}"
+                                                       for _ in [0] if scan["outside"]])
+                return self._run_deny(sid, "this script cannot be approved automatically (" + why[:300] + "); the human must approve a plan "
+                                           "covering it", sha, [plan_id], extra=extra, identity=ident)
+            entry_hash = cover["hash"]
+        res = self.reviewer.review_script(plan, text, args, stdin_text)        # network, outside the lock
+        op = self._opinion(res)
+        with self.lock_scope("run-check-done"):
+            still = [a for a in self._purge(str(sid), self.session(sid)) if a["hash"] == entry_hash]
+            if not still or self.state.get("auto_halt") or self.auto_mode != "active":
+                return self._run_deny(sid, "the plan ended or automatic approval was halted while the script was reviewed", sha, [plan_id],
+                                      opinion=op, extra=extra, identity=ident)
+            if not self.reviewer.approves_script(res):
+                return self._run_deny(sid, "the reviewer did not approve this script (" + "; ".join(res.get("reasons") or [])[:250] + "); the "
+                                           "human must approve a plan covering it", sha, [plan_id], opinion=op, extra=extra, identity=ident)
+            recorded = self.jr("run-check", plans=[plan_id], action=dict(extra, kind="script", script_sha256=sha), opinion=op,
+                               result="allowed: the reviewer found the content inside the approved plan", identity=ident,
+                               tier=str(cover.get("auto_tier") or "auto"))
+            if not recorded:                                                    # no automatic approval without its durable record
+                return self._run_deny(sid, "the journal could not record the approval", sha, [plan_id], opinion=op, extra=extra, identity=ident)
+            self._usage_dirty = True
+            self._touch_usage(still[0], "script", cmdline, {})
+            return {"decision": "allow", "reason": "", "sha256": sha}
+
     def keeper_command(self, cmd):
         """`keeper-propose …` or `keeper-status` alone in a Bash call: (name, {option: value}), else None."""
         try:
@@ -1115,6 +1263,21 @@ class Keeper:
                 # burn the headless job's own time budget on every single run.
                 res["hash"], res["wait"] = out["hash"], min(int(opts["wait"]), effective_wait_max(self.cfg))
             return res
+        rs = self.run_shape(tool_input.get("command", "")) if tool == "Bash" else None
+        if rs:
+            # `keeper-run <sh|bash> <script> [args] [< input]`, by its absolute path: the hook cannot judge the content, so it only
+            # checks that the session holds a plan with the action `script`; the verdict that counts is the daemon's `run-check`,
+            # taken on the bytes the wrapper reads once and then executes.
+            s_ = self.session(sid)
+            active = self._purge(sid, s_)
+            if any("script" in a["plan"].get("actions", []) for a in active) or self.cfg["mode"] != "block":
+                now = self.now()
+                self._announced = [x for x in self._announced if x["at"] > now - 120][-50:] + [
+                    {"key": self._run_key(cwd, rs["interpreter"], rs["script"], rs["args"]), "sid": sid, "at": now}]
+                return {"decision": "allow", "reason": ""}
+            why = "keeper: keeper-run runs a script only under an active plan whose actions include `script`. Propose one with keeper-propose."
+            self.log({"event": "denied", "session": sid, "tool": tool, "category": "script", "shape": "keeper-run … [script]", "plans": []})
+            return {"decision": "deny", "reason": why}
         if tool == "Bash":
             # Standing plans (design §2): an exact literal match is allowed immediately, logged, and never even
             # reaches the heuristic classifier below -- there is no category/target ambiguity to get wrong for a
@@ -1161,6 +1324,10 @@ class Keeper:
             match, gaps = None, []
             call_t, call_why = self.tiers.call_tier(tool, st, cat, d)      # what this very call is, whatever the plan says
             for a_ in active:                       # one plan must cover the item ENTIRELY; the gaps explain why none did
+                if a_.get("auto") and cat == "script":
+                    gaps.append((a_, {"category": "script", "why": "an automatically approved plan covers a script only through "
+                                                                   "/opt/agent-guardrails/bin/keeper-run, never `bash script.sh`"}))
+                    continue
                 if a_.get("auto") and call_t == 3:
                     # An automatically approved plan never covers a call that is irreversible, outbound, secret-related or
                     # unknown to the classifier: the final tier is the maximum of the declared scope and the real command.
@@ -1843,6 +2010,8 @@ def serve(keeper, cfg, ready=None):
                 with keeper.lock_scope("status"):
                     state = keeper.plan_status(h)
                 return self.reply({"state": state})
+            if req.get("op") == "run-check":
+                return self.reply(keeper.run_check(req, peer_uid=uid))
             if req.get("op") == "session-end":
                 with keeper.lock_scope("session-end"):
                     keeper.session_end(req.get("session"), peer_uid=uid)
