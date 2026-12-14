@@ -471,6 +471,44 @@ class Scope(unittest.TestCase):
         self.assertEqual(gap2["category"], "script")
 
 
+class ProjectHookFiles(unittest.TestCase):
+    """23/11/2026: a project-level hook can rewrite a call the keeper allowed (measured), so those files are never writable under a plan."""
+
+    def test_project_level_settings_and_hooks_are_protected_in_any_project(self):
+        for p in ("/srv/app/.claude/settings.json", "/srv/app/.claude/settings.local.json", "/srv/app/.claude/hooks/pre.sh",
+                  "/srv/app/sub/dir/.claude/hooks", "./.claude/settings.json", "/a/b/c/.claude/hooks/x/y.py"):
+            self.assertTrue(g.is_protected(p), p)
+
+    def test_neighbours_are_not_protected(self):
+        for p in ("/srv/app/.claude/notes.md", "/srv/app/claude/settings.json", "/srv/app/.claude/settings.json.bak.txt/x",
+                  "/srv/app/.claudex/settings.json", "/srv/app/settings.json", "/srv/app/.claude/hooksfile.md"):
+            self.assertFalse(g.is_protected(p), p)
+
+    def test_a_write_tool_or_a_shell_redirect_to_them_is_never_covered(self):
+        plan = {"id": "p", "actions": ["edit", "script", "git", "doc"], "targets": ["dir:/srv/app"], "ttl": 30}
+        for tool, ti in (("Write", {"file_path": "/srv/app/.claude/settings.json", "content": "{}"}),
+                         ("Edit", {"file_path": "/srv/app/.claude/hooks/pre.sh", "old_string": "a", "new_string": "b"}),
+                         ("Bash", {"command": "echo '{}' > /srv/app/.claude/settings.local.json"}),
+                         ("Bash", {"command": "cp x /srv/app/.claude/hooks/pre.sh"})):
+            kind, detail = g.classify(tool, ti)
+            self.assertEqual(g.category(tool, ti, kind, detail), "protected", (tool, ti))
+            self.assertIsNotNone(g.coverage_gap(plan, tool, ti, "protected", ti.get("command")), (tool, ti))
+
+    def test_reading_them_is_still_a_read(self):
+        self.assertEqual(g.classify("Read", {"file_path": "/srv/app/.claude/settings.json"})[0], "read")
+
+    def test_a_symlink_to_them_is_followed(self):
+        import tempfile, shutil
+        d = tempfile.mkdtemp(prefix="pj", dir=os.path.expanduser("~") if os.path.isdir(os.path.expanduser("~")) else None)
+        try:
+            os.makedirs(os.path.join(d, ".claude"))
+            link = os.path.join(d, "innocent.txt")
+            os.symlink(os.path.join(d, ".claude", "settings.json"), link)
+            self.assertTrue(g.is_protected(link))
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+
 class DirPrefixTarget(unittest.TestCase):
     """K-dir (19/10): `dir:<path>` is an explicit, opt-in subtree grant. Never an implicit one (a bare path keeps
     its pre-existing prefix behaviour, exercised above), never a protected path, never `/` or the home directory."""

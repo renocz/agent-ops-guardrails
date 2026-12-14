@@ -125,17 +125,51 @@ first; Python only if go-gate's own `python_kind` says it is pure.
 5. Programs the script runs are bounded **by name** (optionally sha256) against `allowed_programs` in the root config; a program outside the
    list escalates. On the remote side, only the name can be checked, never the binary.
 
-**Feasibility, checked now.** Claude Code documents that a PreToolUse hook can return `updatedInput` (replacing the tool
-input, for Bash the `command` string) with `permissionDecision` `allow` or `ask`; there is no separate stdin channel,
-standard input comes from the command text, so rewriting the command also rewrites stdin. Seen in the docs, not run:
-(a) two PreToolUse hooks (secret-guard and keeper) both returning `updatedInput`; (b) whether the rewritten command is
-shown again to the keeper hook; (c) behaviour in `claude -p` under managed settings on the pinned Claude Code version.
-The docs also warn that an `updatedInput` without an explicit decision can be denied in auto mode, so the keeper always
-sets one. **PR 4 starts with a spike on a real Claude Code (macOS) for (a), (b), (c)**; the code for the copy is written only
-after it. Fallbacks if the spike fails: (A) hash check at run time by a root-owned wrapper, or (B) scripts submitted
-to a keeper-owned folder. Both leave a window: bash reads a script lazily, so a change during the run is not seen by (A).
+**Spike result (macOS, Claude Code 2.1.345, 23/11/2026, run by the owner's local agent; every line below is an observed output).**
 
-**Residual window, written into the README limits whatever the outcome**: files read as data, programs on the remote
+| Question | Observed |
+|---|---|
+| A hook rewrites a Bash command with `updatedInput` + `allow` | Yes: the rewritten command runs, the agent only sees its result |
+| Standard input (`< file`, heredoc, pipe) | Rewriting the command rewrites the input: the other file, heredoc or pipe content is what is read |
+| `ask` in `claude -p` | Behaves as a refusal; the refused command recorded is already the rewritten one |
+| Two hooks both returning `updatedInput` | They run **in parallel**, no error, no merge: **the last one to finish wins** (a race, not the declaration order) |
+| One hook rewrites, another denies | `deny` always wins, whatever the order |
+| Is the rewritten command shown to the hooks again | **No**: one PreToolUse record per call, with the original command |
+| A hook that crashes | Exit 1 or invalid JSON with exit 0: the command runs, even with `"onFailure": "block"` for invalid JSON; exit 2: blocked; exit 1 with `"onFailure": "block"`: blocked |
+| `--settings` hook next to a project hook | Both run |
+| `SessionEnd` | Fires on a normal end, on SIGINT and on SIGTERM (reason `other`); **does not fire on `kill -9`**. `/exit`, Ctrl-D and Ctrl-C in an interactive session: not tested (trust dialog) |
+| Managed settings | Not testable without root |
+
+Consequences. (1) Rewriting works, but it is only safe if the keeper's hook is the only one that can rewrite a call, and the keeper does
+not use it today (a repository grep finds no `updatedInput`). (2) **A finding that reaches beyond scripts:** any other hook, a project hook
+the agent writes into `.claude/settings.json`, a hook passed with `--settings`, or one carried by a plugin, can rewrite a call the keeper
+just allowed, and nothing looks at the rewritten command. This PR series closes what it can: writing project-level `.claude/settings.json`,
+`.claude/settings.local.json` and `.claude/hooks/` is now protected (no plan covers it), and the installer has an opt-in
+`--managed-hooks-only` that sets `allowManagedHooksOnly` (the documentation says it blocks user, project, local and plugin hooks). It is
+opt-in because it also stops the owner's own hooks (secret-guard, go-gate in `~/.claude/settings.json`) unless they are registered in the
+managed settings too. Skills, agents and commands can also carry hooks in their frontmatter: only `allowManagedHooksOnly` covers that.
+(3) `SessionEnd` is not a reliable end of a plan: a killed process sends nothing, so the declared max and the 24 h ceiling stay the real bound.
+
+**Proposed mechanism for scripts, to validate before any code (it replaces the rewrite and the keeper-owned frozen directory).** A root-owned
+wrapper, `keeper-run`, runs under `env -i python3 -I`:
+
+1. The agent runs `keeper-run <interpreter> <script> [args]`, optionally with a file on the wrapper's standard input. The closed shapes
+   stay the ones above; anything else is not eligible (human card).
+2. The wrapper reads the script file **once**, and its own standard input to the end, into memory (size caps), and sends the bytes, the
+   arguments, the working directory and the session to the daemon (`run-check` on the same socket).
+3. The daemon applies the plan coverage, the tier, the dynamic-dependency scan and, for an automatic plan, the reviewer's question on
+   **those bytes**; it records the verdict in the journal bound to the sha256 of the content, the arguments and the plan, and answers.
+4. On `allow` the wrapper executes **the bytes it already holds**: the script through a pipe (`<interpreter> /dev/fd/N`), the data on the
+   standard input of the child. Nothing is read from the file again, so there is no window between the check and the run for the script or
+   its input. The hook allows `keeper-run ...` for a plan with `script`; the verdict that matters is the daemon's, taken at run time.
+5. An automatic plan never covers a script run any other way (`bash x.sh`): only a plan the human approved does, as today.
+
+Why not the rewrite: it needs the keeper to be the only hook that rewrites (not true with project, `--settings` or plugin hooks), the
+rewritten command is never re-checked, and it needs a directory of frozen copies. Why it is still not a proof: the wrapper runs as the agent's
+user, a human plan still allows any script, files the script reads as data are not frozen, the programs it calls are bounded by name only,
+and the remote side of an `ssh` is out of reach. **For opaque scripts the decision is the model's** (plus the static rules).
+
+**Residual window, written into the README limits**: files read as data, programs on the remote
 target, anything a frozen script legitimately does with its own rights, and the `PATH`/environment at run time. **For
 opaque scripts the decision is the model's** (plus the static rules above), not a mechanical proof.
 
@@ -166,6 +200,14 @@ the last PR). Until then behaviour is unchanged.
 - Not testable in CI: root-only attributes (`chattr`, `chflags`), real group and ownership layout, launchd, a real hook
   with `updatedInput`, any real provider.
 - macOS: block mode runs there; **no automated test runs on macOS**. Each PR states what stays unverified there.
+
+## 8b. Status of the build (23/11/2026)
+
+Built: journal (PR 20), per-task plans (PR 21), tier 0 (PR 23), tiers 1 to 3 by code, the per-call guard, the single reviewer, the
+council gate, observe mode, the caps, the evaluation script (PR 4). **Not built**: scripts (the frozen copy, the per-script question, the
+dynamic-dependency check, the programs list): they wait for the spike on a real Claude Code; the routine `git push` exception (every push is
+human-approved); SSH study. Deviation from section 4, on purpose: the reviewers receive the structured scope only (the agent's text is opt-in),
+because without scripts there is nothing else to judge and free text is the injection channel.
 
 ## 9. Delivery
 

@@ -28,6 +28,10 @@ cd council && python3 -m unittest test_council.py
 cd leak-check && python3 -m unittest test_leak_check.py
 ```
 
+Run every suite from a checkout **outside** `/tmp`, `/private/tmp` (what `/tmp` is on macOS) and `/var/folders`: the classifier treats those
+folders as free scratch zones, so about 26 keeper and go-gate tests fail there (measured on macOS, 23/11/2026: all of them pass from a checkout in
+the home folder, on the feature branch and on `main`).
+
 ## Rules of the house
 
 - **A change comes with a test**, and for a guard, a check that the test fails when the guard is removed (a

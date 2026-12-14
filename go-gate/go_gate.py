@@ -203,9 +203,17 @@ def real(path):
         return os.path.normpath(p)
 
 
+# 23/11/2026 (measured on a real Claude Code, macOS): a project-level hook can return `updatedInput`, hooks run in parallel and the
+# last to finish wins, and the rewritten command is NOT shown to any hook again. A hook the agent writes into a project's
+# `.claude/settings.json` (or `.claude/settings.local.json`, or a script under `.claude/hooks/`) could therefore rewrite a call
+# the keeper just allowed. Writing those files, in ANY project, is protected: no plan covers it. (Skills, agents and commands can
+# also carry hooks in their frontmatter: not covered here; the complete answer is `allowManagedHooksOnly` in the managed settings.)
+PROJECT_HOOK_FILES = re.compile(r"(?:^|/)\.claude/(?:settings(?:\.local)?\.json|hooks)(?:/|$)")
+
+
 def is_protected(path):
     r = real(path)
-    return any(r == x or r.startswith(x + os.sep) for x in protected_paths())
+    return any(r == x or r.startswith(x + os.sep) for x in protected_paths()) or bool(PROJECT_HOOK_FILES.search(r))
 
 
 # K-dir (19/10): the keeper's own system paths, outside the agent's home and normally out of its reach by file

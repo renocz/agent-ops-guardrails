@@ -24,7 +24,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$HERE/.." && pwd)"
 MODE=dry PREFIX="" OWNER="" CHAT="" GATE_MODE=block UI_LANG=en
-AGENTS=() REPLACE_AGENT_UIDS=0
+AGENTS=() REPLACE_AGENT_UIDS=0 MANAGED_HOOKS_ONLY=0
 HOOK_TIMEOUT=60 WAIT_MAX=50   # hook timeout must be >= WAIT_MAX + HOOK_MARGIN (keeperd.py's HOOK_TIMEOUT_MARGIN_SEC)
 HOOK_MARGIN=10
 SAFE_REPOS=()                 # K6: repos where a git read verb is trusted (empty = every git read needs a plan)
@@ -33,6 +33,7 @@ while [ $# -gt 0 ]; do
     --apply) MODE=apply ;;
     --prefix) MODE=prefix; PREFIX="${2%/}"; shift ;;
     --agent-user) AGENTS+=("$2"); shift ;;          # repeatable: one per non-root user that must reach the socket
+    --managed-hooks-only) MANAGED_HOOKS_ONLY=1 ;;    # add "allowManagedHooksOnly": only managed hooks run (see the README: the user's own hooks stop too)
     --replace-agent-uids) REPLACE_AGENT_UIDS=1 ;;   # reinstall: set agent_uids to exactly this run's list (default: merge)
     --owner-id) OWNER="$2"; shift ;;
     --chat-id) CHAT="$2"; shift ;;
@@ -179,7 +180,7 @@ fi
 mkd "$BASE" 755 "root:$ROOTGRP"
 mkd "$LIB" 755 "root:$ROOTGRP"
 mkd "$BIN" 755 "root:$ROOTGRP"
-for f in "$HERE/keeperd.py" "$HERE/journal.py" "$HERE/tier0.py" "$HERE/keeper_client.py" "$REPO/go-gate/go_gate.py" "$REPO/secret-guard/secret_guard.py"; do
+for f in "$HERE/keeperd.py" "$HERE/journal.py" "$HERE/tier0.py" "$HERE/tiers.py" "$HERE/reviewer.py" "$REPO/council/ops_council.py" "$HERE/keeper_client.py" "$REPO/go-gate/go_gate.py" "$REPO/secret-guard/secret_guard.py"; do
   put "$LIB/$(basename "$f")" 644 "root:$ROOTGRP" "$f"
 done
 printf '#!/bin/sh\nexec /usr/bin/env -i %s -I %s/keeper_client.py propose "$@"\n' "$PY" "$LIB" > "$TMP/keeper-propose"
@@ -333,9 +334,9 @@ echo "-- 5. Claude Code managed settings: $MANAGED"
 # Council review (08/10): existing managed settings are merged (backup kept), never skipped: a keeper without its
 # hook registered would gate nothing.
 EXISTING="$MANAGED"; [ "$MODE" = prefix ] && EXISTING="$PREFIX$MANAGED"
-"$PY" - "$HOOK_CMD" "$BASE" "$EXISTING" "$HOOK_TIMEOUT" > "$TMP/managed.json" <<'PYEOF'
+"$PY" - "$HOOK_CMD" "$BASE" "$EXISTING" "$HOOK_TIMEOUT" "$MANAGED_HOOKS_ONLY" > "$TMP/managed.json" <<'PYEOF'
 import json, os, sys
-cmd, base, existing, hook_timeout = sys.argv[1:]
+cmd, base, existing, hook_timeout, managed_only = sys.argv[1:]
 cur = {}
 if os.path.exists(existing):
     cur = json.load(open(existing))          # unreadable JSON: stop here, the install fails before writing
@@ -363,6 +364,13 @@ if not any(h.get("command") == cmd for e in post for h in e.get("hooks", [])):
 end = cur["hooks"].setdefault("SessionEnd", [])
 if not any(h.get("command") == cmd for e in end for h in e.get("hooks", [])):
     end.append({"hooks": [{"type": "command", "command": cmd, "timeout": 10}]})
+# 23/11/2026 (measured on a real Claude Code): hooks of the project, `--settings` and the user all run next to the managed ones, in
+# parallel, and a hook that returns `updatedInput` can rewrite a call the keeper just allowed; the rewritten command is not shown to
+# any hook again. `allowManagedHooksOnly` (documented) blocks user, project, local and plugin hooks. It is opt-in because it also
+# stops the user's own hooks (secret-guard, go-gate registered in ~/.claude/settings.json) unless they are registered in the
+# managed settings too. A reinstall without the flag never removes it.
+if managed_only == "1":
+    cur["allowManagedHooksOnly"] = True
 d = cur.setdefault("permissions", {}).setdefault("deny", [])
 d[:] = [x for x in d if x not in legacy]       # drop the useless Write(...) duplicates an earlier install wrote
 d += [x for x in deny if x not in d]
