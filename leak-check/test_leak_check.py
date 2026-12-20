@@ -241,6 +241,39 @@ class LeakCheck(unittest.TestCase):
         self.assertIn("LEAK", r.stdout)
         self.assertNotIn(FAKE, r.stdout + r.stderr)
 
+    def test_large_log_is_streamed_not_loaded_whole(self):
+        """A multi-gigabyte session log once needed ~15 GB of memory because the whole decoded text was built in one string.
+        Here a ~30 MB log must be scanned with a small peak, and the same total found as before (the secret at the very
+        start, in the middle and at the very end of the file, plus one split by a block boundary)."""
+        import tracemalloc
+        path = f"{self.t}/big.jsonl"
+        os.makedirs(self.t, exist_ok=True)
+        filler = json.dumps({"message": {"content": [{"type": "text", "text": "x" * 3000}]}}) + "\n"
+        hit = json.dumps({"message": {"content": [{"type": "text", "text": f"psql -W {FAKE}"}]}}) + "\n"
+        lines = 10000
+        with open(path, "w") as f:
+            f.write(hit)
+            for i in range(lines):
+                f.write(filler)
+                if i == lines // 2:
+                    f.write(hit)
+            f.write(hit)
+        self.assertGreater(os.path.getsize(path), 30_000_000)
+        tracemalloc.start()
+        r = lc.scan(self.cfg)
+        peak = tracemalloc.get_traced_memory()[1]
+        tracemalloc.stop()
+        self.assertLess(peak, 20_000_000)
+        self.assertEqual(self.names(r), ["DB_PASSWORD"])
+        self.assertEqual(r["leaks"][0]["occurrences"], 3)
+
+    def test_streamed_decoding_matches_whole_file_decoding(self):
+        transcript(f"{self.t}/s.jsonl", 'a "quoted" word', "line one\nline two", FAKE)
+        whole = lc.decoded(f"{self.t}/s.jsonl")
+        self.assertEqual(whole, "\n".join(lc.decoded_chunks(f"{self.t}/s.jsonl")))
+        self.assertIn('a "quoted" word', whole)
+        self.assertIn("line one\nline two", whole)
+
 
 if __name__ == "__main__":
     unittest.main()
