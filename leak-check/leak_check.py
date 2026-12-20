@@ -295,18 +295,39 @@ def strings(obj):
             yield from strings(v)
 
 
+def decoded_chunks(path):
+    """The text the agent saw or wrote, one input line at a time (so a multi-gigabyte session log never sits in memory).
+    JSON lines are decoded (so \\" \\\\ \\n come back as they were), other files are raw. A secret is a single line of
+    text, so counting it chunk by chunk gives the same total as counting it in the whole file."""
+    as_json = path.endswith((".jsonl", ".json"))
+    with open(path, errors="replace") as f:
+        for line in f:
+            if not as_json:
+                yield line
+                continue
+            line = line.rstrip("\n")
+            try:
+                yield "\n".join(strings(json.loads(line)))
+            except ValueError:
+                yield line
+
+
+def batched(chunks, limit=1 << 20):
+    """Join small chunks into blocks of about `limit` characters, always cut between two chunks, never inside one."""
+    block, size = [], 0
+    for c in chunks:
+        block.append(c)
+        size += len(c) + 1
+        if size >= limit:
+            yield "\n".join(block)
+            block, size = [], 0
+    if block:
+        yield "\n".join(block)
+
+
 def decoded(path):
-    """The text the agent saw or wrote: JSON lines are decoded (so \\" \\\\ \\n come back as they were), other files raw."""
-    raw = read_text(path)
-    if not path.endswith((".jsonl", ".json")):
-        return raw
-    out = []
-    for line in raw.splitlines():
-        try:
-            out.extend(strings(json.loads(line)))
-        except ValueError:
-            out.append(line)
-    return "\n".join(out)
+    """The whole decoded text of a file. Kept for callers that need one string; the scan itself streams."""
+    return "\n".join(decoded_chunks(path))
 
 
 def scan(cfg, targets=None):
@@ -319,18 +340,22 @@ def scan(cfg, targets=None):
         files += files_of(pattern)
     hits = []
     for t in files:
+        counts = {}
         try:
-            text = decoded(t)
+            for block in batched(decoded_chunks(t)):
+                for v in values:
+                    n = block.count(v)
+                    if n:
+                        counts[v] = counts.get(v, 0) + n
         except OSError as e:
             MISSING.append(f"{t} ({type(e).__name__})")
             continue
         per_secret = {}
-        for v, (name, kind) in values.items():
-            n = text.count(v)
-            if n:
-                key = name.split(" (private key, line")[0] + (" (private key)" if kind == "key" else "")
-                c, ids = per_secret.get(key, (0, set()))
-                per_secret[key] = (c + n, ids | {value_id(v)})
+        for v, n in counts.items():
+            name, kind = values[v]
+            key = name.split(" (private key, line")[0] + (" (private key)" if kind == "key" else "")
+            c, ids = per_secret.get(key, (0, set()))
+            per_secret[key] = (c + n, ids | {value_id(v)})
         hits += [{"secret": k, "transcript": t, "occurrences": n, "vid": ",".join(sorted(ids))}
                  for k, (n, ids) in per_secret.items()]
     return {"mode": "scan", "secrets_checked": len(values), "inventory": inventory, "files_scanned": len(files),
